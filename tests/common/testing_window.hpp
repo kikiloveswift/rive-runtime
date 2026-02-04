@@ -57,6 +57,7 @@ public:
 
         angle,
         dawn,
+        wgpu,
         rhi,
         coregraphics,
         skia,
@@ -209,7 +210,7 @@ public:
                                   const BackendParams&,
                                   void* platformWindow);
 #if defined(__APPLE__) && !defined(RIVE_UNREAL)
-    static TestingWindow* MakeMetalTexture();
+    static TestingWindow* MakeMetalTexture(const BackendParams&);
 #endif
     static TestingWindow* MakeCoreGraphics();
     static TestingWindow* MakeFiddleContext(Backend,
@@ -219,6 +220,7 @@ public:
     static TestingWindow* MakeVulkanTexture(const BackendParams&);
     static TestingWindow* MakeAndroidVulkan(const BackendParams&,
                                             void* platformWindow);
+    static TestingWindow* MakeWGPU(const BackendParams&);
     static TestingWindow* MakeSkia();
     static TestingWindow* MakeNULL();
 

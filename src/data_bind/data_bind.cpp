@@ -12,6 +12,7 @@
 #include "rive/data_bind/bindable_property_boolean.hpp"
 #include "rive/data_bind/bindable_property_trigger.hpp"
 #include "rive/data_bind/bindable_property_integer.hpp"
+#include "rive/data_bind/data_bind_container.hpp"
 #include "rive/data_bind/context/context_value.hpp"
 #include "rive/data_bind/context/context_value_asset_image.hpp"
 #include "rive/data_bind/context/context_value_artboard.hpp"
@@ -115,32 +116,41 @@ StatusCode DataBind::import(ImportStack& importStack)
 
 DataType DataBind::outputType()
 {
-    if (converter())
+    if (converter() && converter()->outputType() != DataType::input &&
+        converter() && converter()->outputType() != DataType::none)
     {
         return converter()->outputType();
     }
-    switch (m_Source->coreType())
+    return sourceOutputType();
+}
+
+DataType DataBind::sourceOutputType()
+{
+    if (m_Source != nullptr)
     {
-        case ViewModelInstanceNumberBase::typeKey:
-            return DataType::number;
-        case ViewModelInstanceStringBase::typeKey:
-            return DataType::string;
-        case ViewModelInstanceEnumBase::typeKey:
-            return DataType::enumType;
-        case ViewModelInstanceColorBase::typeKey:
-            return DataType::color;
-        case ViewModelInstanceBooleanBase::typeKey:
-            return DataType::boolean;
-        case ViewModelInstanceListBase::typeKey:
-            return DataType::list;
-        case ViewModelInstanceTriggerBase::typeKey:
-            return DataType::trigger;
-        case ViewModelInstanceSymbolListIndexBase::typeKey:
-            return DataType::symbolListIndex;
-        case ViewModelInstanceAssetImageBase::typeKey:
-            return DataType::assetImage;
-        case ViewModelInstanceArtboardBase::typeKey:
-            return DataType::artboard;
+        switch (m_Source->coreType())
+        {
+            case ViewModelInstanceNumberBase::typeKey:
+                return DataType::number;
+            case ViewModelInstanceStringBase::typeKey:
+                return DataType::string;
+            case ViewModelInstanceEnumBase::typeKey:
+                return DataType::enumType;
+            case ViewModelInstanceColorBase::typeKey:
+                return DataType::color;
+            case ViewModelInstanceBooleanBase::typeKey:
+                return DataType::boolean;
+            case ViewModelInstanceListBase::typeKey:
+                return DataType::list;
+            case ViewModelInstanceTriggerBase::typeKey:
+                return DataType::trigger;
+            case ViewModelInstanceSymbolListIndexBase::typeKey:
+                return DataType::symbolListIndex;
+            case ViewModelInstanceAssetImageBase::typeKey:
+                return DataType::assetImage;
+            case ViewModelInstanceArtboardBase::typeKey:
+                return DataType::artboard;
+        }
     }
     return DataType::none;
 }
@@ -253,11 +263,6 @@ bool DataBind::canSkip()
 
 void DataBind::update(ComponentDirt value)
 {
-    if ((value & ComponentDirt::Dependents) == ComponentDirt::Dependents &&
-        m_dataConverter != nullptr)
-    {
-        m_dataConverter->update();
-    }
     if (m_Source != nullptr && m_ContextValue != nullptr)
     {
         if ((value & ComponentDirt::Bindings) == ComponentDirt::Bindings)
@@ -277,15 +282,16 @@ void DataBind::update(ComponentDirt value)
     }
 }
 
-void DataBind::updateSourceBinding(bool invalidate)
+void DataBind::updateDependents()
 {
-    if ((m_Dirt & ComponentDirt::Dependents) == ComponentDirt::Dependents &&
-        m_dataConverter != nullptr)
+    if (m_dataConverter)
     {
-        m_Dirt &= ~ComponentDirt::Dependents;
         m_dataConverter->update();
     }
-    auto flagsValue = static_cast<DataBindFlags>(flags());
+}
+
+void DataBind::updateSourceBinding(bool invalidate)
+{
     if (toSource())
     {
         if (m_ContextValue != nullptr)
@@ -294,13 +300,24 @@ void DataBind::updateSourceBinding(bool invalidate)
             {
                 m_ContextValue->invalidate();
             }
-            m_ContextValue->applyToSource(
-                m_target,
-                propertyKey(),
-                (flagsValue & DataBindFlags::Direction) ==
-                    DataBindFlags::ToSource);
+            m_ContextValue->applyToSource(m_target,
+                                          propertyKey(),
+                                          isMainToSource());
         }
     }
+}
+
+bool DataBind::isMainToSource()
+{
+    auto flagsValue = static_cast<DataBindFlags>(flags());
+    return (flagsValue & DataBindFlags::Direction) == DataBindFlags::ToSource;
+}
+
+bool DataBind::sourceToTargetRunsFirst()
+{
+    auto flagsValue = static_cast<DataBindFlags>(flags());
+    return (flagsValue & DataBindFlags::SourceToTargetRunsFirst) ==
+           DataBindFlags::SourceToTargetRunsFirst;
 }
 
 void DataBind::addDirt(ComponentDirt value, bool recurse)
@@ -318,31 +335,19 @@ void DataBind::addDirt(ComponentDirt value, bool recurse)
         m_changedCallback();
     }
 #endif
-    if (target() != nullptr)
-    {
-        if (target()->is<DataConverter>())
-        {
-
-            target()->as<DataConverter>()->markConverterDirty();
-        }
-        else if (target()->is<FormulaToken>())
-        {
-
-            target()->as<FormulaToken>()->markDirty();
-        }
-        else if (target()->is<Component>())
-        {
-            auto artboard = target()->as<Component>()->artboard();
-            if (artboard != nullptr)
-            {
-                artboard->onComponentDirty(target()->as<Component>());
-            }
-        }
-    }
     if ((m_Dirt & ComponentDirt::Dependents) != 0 && m_ContextValue != nullptr)
     {
         m_ContextValue->invalidate();
     }
+    if (m_container)
+    {
+        m_container->addDirtyDataBind(this);
+    }
+}
+
+void DataBind::container(DataBindContainer* container)
+{
+    m_container = container;
 }
 
 bool DataBind::bindsOnce()
@@ -373,3 +378,7 @@ bool DataBind::advance(float elapsedTime)
     }
     return false;
 }
+
+void DataBind::file(File* value) { m_file = value; };
+
+File* DataBind::file() const { return m_file; };

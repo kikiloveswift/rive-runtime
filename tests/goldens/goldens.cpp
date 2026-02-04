@@ -14,6 +14,7 @@
 #include "rive/artboard.hpp"
 #include "rive/renderer.hpp"
 #include "rive/file.hpp"
+#include "rive/refcnt.hpp"
 #include "rive/animation/state_machine_instance.hpp"
 #include "rive/static_scene.hpp"
 #include <filesystem>
@@ -378,7 +379,7 @@ int main(int argc, const char* argv[])
                               // we're done.
     TestHarness::Instance().shutdown();
 #ifdef __EMSCRIPTEN__
-    EM_ASM(window.close(););
+    EM_ASM(if (window && window.close) window.close(););
 #endif
     return 0;
 }

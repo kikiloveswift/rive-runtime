@@ -7,9 +7,11 @@
 #include "rive/renderer.hpp"
 #include "rive/math/vec2d.hpp"
 #include "rive/shapes/paint/image_sampler.hpp"
+#include "rive/viewmodel/viewmodel_instance_color.hpp"
 #include "rive/viewmodel/viewmodel_instance_value.hpp"
 #include "rive/viewmodel/viewmodel_instance_viewmodel.hpp"
 #include "rive/viewmodel/viewmodel_instance_number.hpp"
+#include "rive/viewmodel/viewmodel_instance_string.hpp"
 #include "rive/viewmodel/viewmodel_instance_trigger.hpp"
 #include "rive/viewmodel/viewmodel_instance_list.hpp"
 #include "rive/viewmodel/viewmodel.hpp"
@@ -54,7 +56,7 @@ enum class LuaAtoms : int16_t
     clamp,
     repeat,
     mirror,
-    trilinear,
+    bilinear,
     nearest,
 
     // Paint
@@ -331,14 +333,11 @@ public:
     static constexpr const char* luaName = "Artboard";
     static constexpr bool hasMetatable = true;
 
-    // void draw(lua_State* L);
-    // void advance(lua_State* L);
-
     Artboard* artboard() { return m_artboard.get(); }
     int pushData(lua_State* L);
     int instance(lua_State* L);
 
-    void advance(float seconds);
+    bool advance(float seconds);
 
 private:
     rcp<File> m_file;
@@ -459,6 +458,30 @@ private:
     std::unordered_map<ViewModelInstance*, int> m_propertyRefs;
 };
 
+class ScriptedPropertyColor : public ScriptedProperty
+{
+public:
+    ScriptedPropertyColor(lua_State* L, rcp<ViewModelInstanceColor> value);
+    static constexpr uint8_t luaTag = LUA_T_COUNT + 16;
+    static constexpr const char* luaName = "PropertyColor";
+    static constexpr bool hasMetatable = true;
+
+    int pushValue();
+    void setValue(unsigned value);
+};
+
+class ScriptedPropertyString : public ScriptedProperty
+{
+public:
+    ScriptedPropertyString(lua_State* L, rcp<ViewModelInstanceString> value);
+    static constexpr uint8_t luaTag = LUA_T_COUNT + 17;
+    static constexpr const char* luaName = "PropertyString";
+    static constexpr bool hasMetatable = true;
+
+    int pushValue();
+    void setValue(const std::string& value);
+};
+
 // Make
 // ScriptedPropertyViewModel
 //      - Nullable ViewModelInstanceValue (ViewModelInstanceViewModel)
@@ -466,18 +489,8 @@ private:
 // ScriptedPropertyEnum
 //      - Nullable ViewModelInstanceValue (ViewModelInstanceEnum)
 //      - Requires DataEnum for expected types
-// ScriptedPropertyNumber
-//      - Nullable ViewModelInstanceValue (ViewModelInstanceNumber)
-// ScriptedPropertyString
-//      - Nullable ViewModelInstanceValue (ViewModelInstanceString)
-// ScriptedPropertyTrigger
-//      - Nullable ViewModelInstanceValue (ViewModelInstanceTrigger)
 // ScriptedPropertyArtboard
 //      - Nullable ViewModelInstanceValue (ViewModelInstanceArtboard)
-// ScriptedPropertyColor
-//      - Nullable ViewModelInstanceValue (ViewModelInstanceColor)
-// ScriptedPropertyList
-//      - Nullable ViewModelInstanceValue (ViewModelInstanceList)
 
 // Make renderer: return lua_newrive<ScriptedRenderer>(L, renderer);
 template <class T, class... Args>
@@ -554,6 +567,7 @@ public:
     ScriptingContext(Factory* factory) : m_factory(factory) {}
     Factory* factory() const { return m_factory; }
 
+    virtual void printError(lua_State* state) = 0;
     virtual void printBeginLine(lua_State* state) = 0;
     virtual void print(Span<const char> data) = 0;
     virtual void printEndLine() = 0;

@@ -2,12 +2,15 @@
 
 import argparse
 import atexit
+import base64
 import glob
 import http.server
 import os
+import pathlib
 import platform
 import queue
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -30,7 +33,7 @@ parser.add_argument("tools",
                     help="which tool(s) to run")
 parser.add_argument("-B", "--builddir",
                     type=str,
-                    default=None,
+                    default=os.getenv("RIVE_BUILDDIR"),
                     help="output directory from build")
 parser.add_argument("-b", "--backend",
                     type=str,
@@ -67,7 +70,8 @@ parser.add_argument("-m", "--match",
 parser.add_argument("-t", "--target",
                     default="host",
                     choices=["host", "android", "ios", "iossim", "unreal",
-                             "unreal_android", "webbrowser", "webserver"],
+                             "unreal_android", "webbrowser", "webserver",
+                             "webbrowserandroid", "webserverandroid"],
                     help="which platform to run on")
 parser.add_argument("-a", "--android-arch",
                     default="arm64",
@@ -77,7 +81,7 @@ parser.add_argument("-u", "--ios_udid",
                     default=None,
                     help="unique id of iOS device to run on (--target=ios or iossim)")
 parser.add_argument("-c", "--webclient",
-                    default=None,
+                    default=os.getenv("RIVE_WEBCLIENT"),
                     help="executable to launch when --target=webserver")
 parser.add_argument("-k", "--options",
                     type=str,
@@ -91,6 +95,8 @@ parser.add_argument("-r", "--remote",
                     help="target is remote; serve from host IP instead of localhost")
 parser.add_argument("--build-only", action='store_true',
                     help="only build, don't deploy")
+parser.add_argument("-i", "--install-only", action='store_true',
+                    help="only build & install, don't deploy")
 parser.add_argument("--no-rebuild", action='store_true',
                     help="don't rebuild the native tools in builddir")
 parser.add_argument("-n", "--no-install", action='store_true',
@@ -143,7 +149,7 @@ class text_colors:
 
 # Launch a process in a separate thread and crash if it fails.
 class CheckProcess(threading.Thread):
-    def __init__(self, cmd):
+    def __init__(self, cmd, env=None):
         threading.Thread.__init__(self)
         self.cmd = cmd
         if args.server_only:
@@ -153,14 +159,16 @@ class CheckProcess(threading.Thread):
         if shutil.which(self.cmd[0]) is None:
             print(f'{text_colors.ERROR}' + self.cmd[0] + ' does not exist!' + f'{text_colors.ENDCOL}')
         else:
-            self.proc = subprocess.Popen(self.cmd)
+            self.proc = subprocess.Popen(self.cmd, env=env)
+        self._did_terminate = False
 
     def run(self):
         self.proc.wait()
-        if self.proc.returncode != 0:
+        if not self._did_terminate and self.proc.returncode != 0:
             os._exit(self.proc.returncode)
 
     def terminate(self):
+        self._did_terminate = True
         self.proc.terminate()
 
 def get_local_ip():
@@ -238,7 +246,8 @@ def start_websocket_bridge(tcp_server_address):
             try:
                 async for message in websocket:
                     if isinstance(message, str):
-                        message = message.encode()
+                        # Text sent to our websocket is always base64.
+                        message = base64.b64decode(message)
                     writer.write(message)
                     await writer.drain()
             except:
@@ -274,7 +283,7 @@ class ToolServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     daemon_threads = True
 
     def __init__(self, handler):
-        if args.remote:
+        if args.remote or args.target == "webserver":
             # The device needs to connect over the network instead of localhost.
             self.host = get_local_ip()
         else:
@@ -300,11 +309,6 @@ class ToolServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     def serve_forever_async(self):
         self.serve_thread = threading.Thread(target=self.serve_forever, daemon=True)
         self.serve_thread.start()
-        if self.host == "localhost" and args.target == "android":
-            # Use adb port reverse-forwarding to expose our RIV server to the device.
-            hostname, port = self.server_address # find out what port we were given
-            subprocess.Popen(["adb", "reverse", "tcp:%s" % port, "tcp:%s" % port],
-                             stdout=subprocess.DEVNULL)
         print("TestHarness server running on %s:%u" % self.server_address, flush=True)
 
         if args.target.startswith("web"):
@@ -317,6 +321,28 @@ class ToolServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
             print("HTTP server running from %s on %s:%u" % (args.builddir,
                                                             *self.http_address),
                   flush=True)
+
+        if self.host == "localhost" and "android" in args.target:
+            # Use ADB reverse port forwarding to make the TestHarness server
+            # accessible from the device.
+            server_port = self.server_address[1]
+            subprocess.Popen(["adb", "reverse",
+                              "tcp:%s" % server_port,
+                              "tcp:%s" % server_port],
+                             stdout=subprocess.DEVNULL)
+            print("ADB reverse port forwarding established on port %u for TestHarness server" % server_port,
+                  flush=True)
+
+            if args.target.startswith("web"):
+                # Use ADB reverse port forwarding to make the HTTP server
+                # accessible from the device.
+                http_port = self.http_address[1]
+                subprocess.Popen(["adb", "reverse",
+                                  "tcp:%s" % http_port,
+                                  "tcp:%s" % http_port],
+                                 stdout=subprocess.DEVNULL)
+                print("ADB reverse port forwarding established on port %u for HTTP server" % http_port,
+                      flush=True)
 
 
     # Simple utility to wait until a TCP client tells the server it has finished.
@@ -456,7 +482,7 @@ class TestHarnessRequestHandler(socketserver.BaseRequestHandler):
 
 
 # If we aren't deploying to the host, update the given command to deploy on its intended target.
-def update_cmd_to_deploy_on_target(cmd, test_harness_server):
+def update_cmd_to_deploy_on_target(cmd, test_harness_server, env):
     dirname = os.path.dirname(cmd[0])
     toolname = os.path.basename(cmd[0])
 
@@ -501,10 +527,14 @@ def update_cmd_to_deploy_on_target(cmd, test_harness_server):
         return ["xcrun", "simctl", "launch", args.ios_udid, "rive.app.golden-test-app"] + cmd
 
     elif args.target.startswith("web"):
+        env["RIVE_HTTP_SERVER_DIR"] = str(pathlib.Path(args.builddir).resolve())
         if args.target == "webbrowser":
             client = ["python3", "-m", "webbrowser", "-t"]
+        elif args.target == "webbrowserandroid":
+            client = ["adb", "shell", "am", "start", "-a",
+                      "android.intent.action.VIEW", "-d"]
         elif args.webclient:
-            client = [args.webclient]
+            client = shlex.split(args.webclient)
         else:
             client = ["echo", "\nPlease navigate your web client to:\n\n"]
         return client + ["http://%s:%u/%s.html#%s" % (*test_harness_server.http_address,
@@ -518,6 +548,7 @@ def launch_gms(test_harness_server):
     tool = os.path.join(args.builddir, "gms")
     if platform.system() == "Windows" and args.target  == 'host':
         tool = tool + ".exe"
+    env = os.environ.copy()
     cmd = [tool,
            "--backend", args.backend,
            "--test_harness", "%s:%u" % test_harness_server.server_address]
@@ -528,9 +559,9 @@ def launch_gms(test_harness_server):
         cmd = cmd + ["--match", args.match];
     if args.verbose:
         cmd = cmd + ["--verbose"];
-    cmd = update_cmd_to_deploy_on_target(cmd, test_harness_server)
+    cmd = update_cmd_to_deploy_on_target(cmd, test_harness_server, env)
 
-    procs = [CheckProcess(cmd) for i in range(0, args.jobs_per_tool)]
+    procs = [CheckProcess(cmd, env) for i in range(0, args.jobs_per_tool)]
     for proc in procs:
         proc.start()
 
@@ -541,6 +572,7 @@ def launch_goldens(test_harness_server):
     tool = os.path.join(args.builddir, "goldens")
     if platform.system() == "Windows" and args.target  == 'host':
         tool = tool + ".exe"
+    env = os.environ.copy()
     if args.verbose:
         print("[server] Using '" + tool + "'", flush=True)
 
@@ -564,9 +596,9 @@ def launch_goldens(test_harness_server):
                      "-p%i" % args.png_threads];
     if args.verbose:
         cmd = cmd + ["--verbose"];
-    cmd = update_cmd_to_deploy_on_target(cmd, test_harness_server)
+    cmd = update_cmd_to_deploy_on_target(cmd, test_harness_server, env)
 
-    procs = [CheckProcess(cmd) for i in range(0, args.jobs_per_tool)]
+    procs = [CheckProcess(cmd, env) for i in range(0, args.jobs_per_tool)]
     for proc in procs:
         proc.start()
 
@@ -580,15 +612,16 @@ def launch_player(test_harness_server):
     tool = os.path.join(args.builddir, "player")
     if platform.system() == "Windows" and args.target  == 'host':
         tool = tool + ".exe"
+    env = os.environ.copy()
     cmd = [tool,
            "--test_harness", "%s:%u" % test_harness_server.server_address,
            "--backend", args.backend]
     if args.options:
         cmd += ["--options", args.options]
-    cmd = update_cmd_to_deploy_on_target(cmd, test_harness_server)
+    cmd = update_cmd_to_deploy_on_target(cmd, test_harness_server, env)
 
     rivsqueue.put(args.src)
-    player = CheckProcess(cmd)
+    player = CheckProcess(cmd, env)
     player.start()
     return player
 
@@ -653,7 +686,7 @@ def main():
     elif args.target.startswith("web"):
         args.jobs_per_tool = 1
         if args.builddir == None:
-            args.builddir = f"out/wasm_debug"
+            args.builddir = "out/wasm_debug"
         if args.backend == None:
             args.backend = "gl"
     else:
@@ -685,7 +718,7 @@ def main():
     if not args.no_rebuild and not args.no_install:
         build_rive = [os.path.join(rive_tools_dir, "../build/build_rive.sh")]
         if os.name == "nt":
-            if subprocess.run(["which", "msbuild.exe"]).returncode == 0:
+            if subprocess.run(["where", "msbuild.exe"]).returncode == 0:
                 # msbuild.exe is already on the $PATH; launch build_rive.sh directly.
                 build_rive = ["sh"] + build_rive
             else:
@@ -794,6 +827,9 @@ def main():
                                    "ios_tests/build/Debug-iphonesimulator/rive_ios_tests.app"])
             print()
 
+    if args.install_only:
+        return 0
+
     if args.target == "android":
         atexit.register(force_stop_android_tests_apk)
 
@@ -806,6 +842,11 @@ def main():
                                                   "unreal" in args.target or
                                                   args.target.startswith("web"))
         procs = []
+
+        # Serially deployed targets are finished once they've sent their
+        # shutdown event. If, 1.5 seconds after sending the shutdown event, they
+        # still haven't exited, terminate them.
+        SERIAL_TARGET_TERMINATE_SECONDS = 1.5
 
         def keyboard_interrupt_handler(signal, frame):
             if os.name == "nt":
@@ -824,7 +865,10 @@ def main():
                 procs = launch_gms(test_harness_server)
                 assert(len(procs) == 1)
                 test_harness_server.wait_for_shutdown_event()
-                procs[0].join()
+                procs[0].join(SERIAL_TARGET_TERMINATE_SECONDS)
+                if procs[0].is_alive():
+                    procs[0].terminate()
+                    procs[0].join()
                 procs = []
                 if args.target == "android":
                     force_stop_android_tests_apk()
@@ -839,7 +883,10 @@ def main():
                 procs = launch_goldens(test_harness_server)
                 assert(len(procs) == 1)
                 test_harness_server.wait_for_shutdown_event()
-                procs[0].join()
+                procs[0].join(SERIAL_TARGET_TERMINATE_SECONDS)
+                if procs[0].is_alive():
+                    procs[0].terminate()
+                    procs[0].join()
                 procs = []
                 if args.target == "android":
                     force_stop_android_tests_apk()
@@ -851,7 +898,10 @@ def main():
             test_harness_server.reset_shutdown_event()
             procs = [launch_player(test_harness_server)]
             test_harness_server.wait_for_shutdown_event()
-            procs[0].join()
+            procs[0].join(SERIAL_TARGET_TERMINATE_SECONDS)
+            if procs[0].is_alive():
+                procs[0].terminate()
+                procs[0].join()
             procs = []
 
         # Wait for the processes to finish (if not in serial_deploy mode).

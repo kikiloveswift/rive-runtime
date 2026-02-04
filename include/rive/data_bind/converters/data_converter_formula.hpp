@@ -17,7 +17,7 @@ public:
     DataType outputType() override { return DataType::number; };
     void addToken(FormulaToken*);
     void addOutputToken(FormulaToken*, int);
-    void initialize();
+    void calculateFormula();
     void isInstance(bool value) { m_isInstance = value; }
     void addDirt(ComponentDirt value, bool recurse) override;
 
@@ -28,7 +28,6 @@ protected:
     Core* clone() const override;
     void bindFromContext(DataContext* dataContext, DataBind* dataBind) override;
     void unbind() override;
-    void update() override;
 
 private:
     int getPrecedence(FormulaToken*);

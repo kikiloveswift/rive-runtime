@@ -8,6 +8,7 @@
 #include "common/test_harness.hpp"
 #include "common/testing_window.hpp"
 #include "rive/artboard.hpp"
+#include "rive/refcnt.hpp"
 #include "rive/animation/state_machine_instance.hpp"
 #include "rive/file.hpp"
 #include "rive/text/font_hb.hpp"
@@ -183,7 +184,7 @@ public:
             TestHarness::Instance().shutdown();
 #ifdef __EMSCRIPTEN__
             emscripten_cancel_main_loop();
-            EM_ASM(window.close(););
+            EM_ASM(if (window && window.close) window.close(););
 #else
             exit(0);
 #endif

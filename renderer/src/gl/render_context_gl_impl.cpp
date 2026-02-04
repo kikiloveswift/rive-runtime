@@ -18,8 +18,12 @@
 #include "generated/shaders/constants.glsl.hpp"
 #include "generated/shaders/common.glsl.hpp"
 #include "generated/shaders/draw_path_common.glsl.hpp"
-#include "generated/shaders/draw_path.glsl.hpp"
-#include "generated/shaders/draw_image_mesh.glsl.hpp"
+#include "generated/shaders/draw_path.vert.hpp"
+#include "generated/shaders/draw_raster_order_path.frag.hpp"
+#include "generated/shaders/draw_msaa_path.frag.hpp"
+#include "generated/shaders/draw_image_mesh.vert.hpp"
+#include "generated/shaders/draw_raster_order_image_mesh.frag.hpp"
+#include "generated/shaders/draw_msaa_image_mesh.frag.hpp"
 #include "generated/shaders/bezier_utils.glsl.hpp"
 #include "generated/shaders/tessellate.glsl.hpp"
 #include "generated/shaders/render_atlas.glsl.hpp"
@@ -66,9 +70,9 @@ static bool is_tessellation_draw(gpu::DrawType drawType)
         case gpu::DrawType::imageMesh:
         case gpu::DrawType::interiorTriangulation:
         case gpu::DrawType::atlasBlit:
-        case gpu::DrawType::atomicInitialize:
-        case gpu::DrawType::atomicResolve:
         case gpu::DrawType::msaaStencilClipReset:
+        case gpu::DrawType::renderPassInitialize:
+        case gpu::DrawType::renderPassResolve:
             return false;
     }
     RIVE_UNREACHABLE();
@@ -141,12 +145,11 @@ RenderContextGLImpl::RenderContextGLImpl(
     m_capabilities(capabilities),
     m_plsImpl(std::move(plsImpl)),
     m_atlasType(select_atlas_type(m_capabilities)),
-    m_vsManager(this),
     m_pipelineManager(shaderCompilationMode, this),
     m_state(make_rcp<GLState>(m_capabilities))
 
 {
-    if (m_capabilities.isANGLEOrWebGL &&
+    if (m_capabilities.isANGLESystemDriver &&
         capabilities.KHR_blend_equation_advanced)
     {
         // Some ANGLE devices report support for this extension but render
@@ -629,43 +632,41 @@ protected:
 
     void* onMapBuffer(int bufferIdx, size_t mapSizeInBytes) override
     {
-        if (m_state->capabilities().isANGLEOrWebGL)
-        {
-            // WebGL doesn't support buffer mapping.
-            return shadowBuffer();
-        }
-        else
-        {
 #ifndef RIVE_WEBGL
+        // WebGL doesn't support buffer mapping. Don't use it on ANGLE either
+        // since we don't trust ANGLE with features that haven't been validated
+        // by WebGL.
+        if (!m_state->capabilities().isANGLESystemDriver)
+        {
             m_state->bindBuffer(m_target, m_bufferID);
             return glMapBufferRange(m_target,
                                     0,
                                     mapSizeInBytes,
                                     GL_MAP_WRITE_BIT |
                                         GL_MAP_INVALIDATE_BUFFER_BIT);
-#else
-            // WebGL doesn't declare glMapBufferRange().
-            RIVE_UNREACHABLE();
+        }
+        else
 #endif
+        {
+            return shadowBuffer();
         }
     }
 
     void onUnmapAndSubmitBuffer(int bufferIdx, size_t mapSizeInBytes) override
     {
         m_state->bindBuffer(m_target, m_bufferID);
-        if (m_state->capabilities().isANGLEOrWebGL)
+#ifndef RIVE_WEBGL
+        // WebGL doesn't support buffer mapping. Don't use it on ANGLE either
+        // since we don't trust ANGLE with features that haven't been validated
+        // by WebGL.
+        if (!m_state->capabilities().isANGLESystemDriver)
         {
-            // WebGL doesn't support buffer mapping.
-            glBufferSubData(m_target, 0, mapSizeInBytes, shadowBuffer());
+            glUnmapBuffer(m_target);
         }
         else
-        {
-#ifndef RIVE_WEBGL
-            glUnmapBuffer(m_target);
-#else
-            // WebGL doesn't declare glUnmapBuffer().
-            RIVE_UNREACHABLE();
 #endif
+        {
+            glBufferSubData(m_target, 0, mapSizeInBytes, shadowBuffer());
         }
     }
 
@@ -1101,9 +1102,18 @@ RenderContextGLImpl::DrawShader::DrawShader(
             }
             defines.push_back(GLSL_DRAW_PATH);
             sources.push_back(gpu::glsl::draw_path_common);
-            sources.push_back(interlockMode == gpu::InterlockMode::atomics
-                                  ? gpu::glsl::atomic_draw
-                                  : gpu::glsl::draw_path);
+            if (interlockMode == gpu::InterlockMode::atomics)
+            {
+                sources.push_back(gpu::glsl::atomic_draw);
+            }
+            else
+            {
+
+                sources.push_back(gpu::glsl::draw_path_vert);
+                sources.push_back(interlockMode == gpu::InterlockMode::msaa
+                                      ? gpu::glsl::draw_msaa_path_frag
+                                      : gpu::glsl::draw_raster_order_path_frag);
+            }
             break;
         case gpu::DrawType::msaaStencilClipReset:
             assert(interlockMode == gpu::InterlockMode::msaa);
@@ -1131,9 +1141,18 @@ RenderContextGLImpl::DrawShader::DrawShader(
         case gpu::DrawType::interiorTriangulation:
             defines.push_back(GLSL_DRAW_INTERIOR_TRIANGLES);
             sources.push_back(gpu::glsl::draw_path_common);
-            sources.push_back(interlockMode == gpu::InterlockMode::atomics
-                                  ? gpu::glsl::atomic_draw
-                                  : gpu::glsl::draw_path);
+            if (interlockMode == gpu::InterlockMode::atomics)
+            {
+                sources.push_back(gpu::glsl::atomic_draw);
+            }
+            else
+            {
+
+                sources.push_back(gpu::glsl::draw_path_vert);
+                sources.push_back(interlockMode == gpu::InterlockMode::msaa
+                                      ? gpu::glsl::draw_msaa_path_frag
+                                      : gpu::glsl::draw_raster_order_path_frag);
+            }
             break;
         case gpu::DrawType::imageRect:
             assert(interlockMode == gpu::InterlockMode::atomics);
@@ -1152,10 +1171,14 @@ RenderContextGLImpl::DrawShader::DrawShader(
             }
             else
             {
-                sources.push_back(gpu::glsl::draw_image_mesh);
+                sources.push_back(gpu::glsl::draw_image_mesh_vert);
+                sources.push_back(
+                    interlockMode == gpu::InterlockMode::msaa
+                        ? gpu::glsl::draw_msaa_image_mesh_frag
+                        : gpu::glsl::draw_raster_order_image_mesh_frag);
             }
             break;
-        case gpu::DrawType::atomicResolve:
+        case gpu::DrawType::renderPassResolve:
             assert(interlockMode == gpu::InterlockMode::atomics);
             defines.push_back(GLSL_DRAW_RENDER_TARGET_UPDATE_BOUNDS);
             defines.push_back(GLSL_RESOLVE_PLS);
@@ -1168,7 +1191,7 @@ RenderContextGLImpl::DrawShader::DrawShader(
             sources.push_back(gpu::glsl::draw_path_common);
             sources.push_back(gpu::glsl::atomic_draw);
             break;
-        case gpu::DrawType::atomicInitialize:
+        case gpu::DrawType::renderPassInitialize:
             assert(interlockMode == gpu::InterlockMode::atomics);
             RIVE_UNREACHABLE();
     }
@@ -1226,12 +1249,6 @@ RenderContextGLImpl::DrawProgram::DrawProgram(
     SynthesizedFailureType synthesizedFailureType
 #endif
     ) :
-    m_fragmentShader(renderContextImpl,
-                     GL_FRAGMENT_SHADER,
-                     drawType,
-                     shaderFeatures,
-                     interlockMode,
-                     shaderMiscFlags),
     m_state(renderContextImpl->m_state)
 {
 #ifdef WITH_RIVE_TOOLS
@@ -1243,12 +1260,19 @@ RenderContextGLImpl::DrawProgram::DrawProgram(
     }
 #endif
 
-    const DrawShader& vertexShader =
-        renderContextImpl->m_vsManager.getShader(drawType,
-                                                 shaderFeatures,
-                                                 interlockMode);
+    m_vertexShader =
+        &renderContextImpl->m_pipelineManager.getVertexShaderSynchronous(
+            drawType,
+            shaderFeatures,
+            interlockMode);
 
-    m_vertexShader = &vertexShader;
+    m_fragmentShader =
+        &renderContextImpl->m_pipelineManager.getFragmentShaderSynchronous(
+            drawType,
+            shaderFeatures,
+            interlockMode,
+            shaderMiscFlags);
+
     m_id = glCreateProgram();
 
     // In async mode, we do not need to wait for the shaders to finish compiling
@@ -1256,7 +1280,7 @@ RenderContextGLImpl::DrawProgram::DrawProgram(
     // everything finishes. If the linking fails, that is where we can check the
     // compilation statuses and display compilation errors as needed.
     glAttachShader(m_id, m_vertexShader->id());
-    glAttachShader(m_id, m_fragmentShader.id());
+    glAttachShader(m_id, m_fragmentShader->id());
     glutils::LinkProgram(m_id, glutils::DebugPrintErrorAndAbort::no);
 
     std::ignore = advanceCreation(renderContextImpl,
@@ -1317,12 +1341,12 @@ bool RenderContextGLImpl::DrawProgram::advanceCreation(
                 glutils::PrintShaderCompilationErrors(m_vertexShader->id());
             }
 
-            glGetShaderiv(m_fragmentShader.id(),
+            glGetShaderiv(m_fragmentShader->id(),
                           GL_COMPILE_STATUS,
                           &compiledSuccessfully);
             if (compiledSuccessfully == GL_FALSE)
             {
-                glutils::PrintShaderCompilationErrors(m_fragmentShader.id());
+                glutils::PrintShaderCompilationErrors(m_fragmentShader->id());
             }
 
             glutils::PrintLinkProgramErrors(m_id);
@@ -1561,7 +1585,6 @@ void RenderContextGLImpl::preBeginFrame(RenderContext* ctx)
         //  differently based on whether KHR_blend_equation_advanced is set.
         //  Thankfully we should only have a couple that we just created for
         //  the test.
-        m_vsManager.clearCache();
         m_pipelineManager.clearCache();
     }
 }
@@ -2017,7 +2040,7 @@ void RenderContextGLImpl::flush(const FlushDescriptor& desc)
         else if (desc.interlockMode == gpu::InterlockMode::atomics)
         {
             if (!desc.atomicFixedFunctionColorOutput &&
-                drawType != gpu::DrawType::atomicResolve)
+                drawType != gpu::DrawType::renderPassResolve)
             {
                 // When rendering to an offscreen texture in atomic mode, GL
                 // leaves the target framebuffer bound the whole time, but
@@ -2181,7 +2204,7 @@ void RenderContextGLImpl::flush(const FlushDescriptor& desc)
                 break;
             }
 
-            case gpu::DrawType::atomicResolve:
+            case gpu::DrawType::renderPassResolve:
             {
                 assert(desc.interlockMode == gpu::InterlockMode::atomics);
                 assert(m_plsImpl->rasterOrderingKnownDisabled());
@@ -2190,7 +2213,7 @@ void RenderContextGLImpl::flush(const FlushDescriptor& desc)
                 break;
             }
 
-            case gpu::DrawType::atomicInitialize:
+            case gpu::DrawType::renderPassInitialize:
             {
                 RIVE_UNREACHABLE();
             }
@@ -2248,11 +2271,15 @@ void RenderContextGLImpl::flush(const FlushDescriptor& desc)
     glFlush();
 
 #ifndef RIVE_WEBGL
-    if (m_capabilities.isGLES && m_capabilities.isContextVersionAtLeast(3, 1))
+    // ARM Mali-G78 also needs a memory barrier sometimes to ensure a resolve of
+    // EXT_multisampled_render_to_texture. (Note that the spec says these
+    // resolves should all be implicit and automatic.)
+    //
+    // ALSO NOTE: We only do this barrier on Mali because the barrier actually
+    // introduces corruption on Xiaomi Redmi Note 8 (Qualcomm Adreno 610).
+    if (m_capabilities.isMali && m_capabilities.isGLES &&
+        m_capabilities.isContextVersionAtLeast(3, 1))
     {
-        // In particular, ARM Mali-G78 needs this barrier sometimes to ensure a
-        // resolve of EXT_multisampled_render_to_texture. (Note that the spec
-        // says these resolves should all be implicit and automatic.)
         glMemoryBarrier(GL_ALL_BARRIER_BITS);
     }
 #endif
@@ -2305,24 +2332,19 @@ void RenderContextGLImpl::blitTextureToFramebufferAsDraw(
 {
     if (m_blitAsDrawProgram == 0)
     {
-        // Define "USE_TEXEL_FETCH_WITH_FRAG_COORD" so the shader uses
-        // texelFetch() on the source texture instead of sampling it. This way
-        // we don't have to configure the texture's sampling parameters, and
-        // since textureID potentially refers to an external texture, it would
-        // be very messy to try and change its sampling params.
-        const char* blitDefines[] = {GLSL_USE_TEXEL_FETCH_WITH_FRAG_COORD};
         const char* blitSources[] = {glsl::constants,
+                                     glsl::common,
                                      glsl::blit_texture_as_draw};
         m_blitAsDrawProgram = glutils::Program();
         m_blitAsDrawProgram.compileAndAttachShader(GL_VERTEX_SHADER,
-                                                   blitDefines,
-                                                   std::size(blitDefines),
+                                                   nullptr,
+                                                   0,
                                                    blitSources,
                                                    std::size(blitSources),
                                                    m_capabilities);
         m_blitAsDrawProgram.compileAndAttachShader(GL_FRAGMENT_SHADER,
-                                                   blitDefines,
-                                                   std::size(blitDefines),
+                                                   nullptr,
+                                                   0,
                                                    blitSources,
                                                    std::size(blitSources),
                                                    m_capabilities);
@@ -2399,11 +2421,18 @@ std::unique_ptr<RenderContext> RenderContextGLImpl::MakeContext(
     GLCapabilities capabilities{};
 #ifdef RIVE_WEBGL
     capabilities.isGLES = true;
-    capabilities.isANGLEOrWebGL = true;
+    // If GL_UNMASKED_RENDERER_WEBGL says "ANGLE", that means we are running on
+    // an ANGLE system driver. e.g.:
+    //
+    //   WebGL (probably ANGLE) -> System OpenGL ES (also ANGLE) -> Vulkan
+    //
+    capabilities.isANGLESystemDriver =
+        strstr(rendererString, "ANGLE") != nullptr;
 #else
     capabilities.isGLES = strstr(glVersionStr, "OpenGL ES") != nullptr;
-    capabilities.isANGLEOrWebGL = strstr(glVersionStr, "ANGLE") != nullptr ||
-                                  strstr(rendererString, "ANGLE") != nullptr;
+    capabilities.isANGLESystemDriver =
+        strstr(glVersionStr, "ANGLE") != nullptr ||
+        strstr(rendererString, "ANGLE") != nullptr;
 #endif
     capabilities.isAdreno = strstr(rendererString, "Adreno");
     capabilities.isMali = strstr(rendererString, "Mali");
@@ -2574,14 +2603,7 @@ std::unique_ptr<RenderContext> RenderContextGLImpl::MakeContext(
         else if (strcmp(ext, "GL_EXT_clip_cull_distance") == 0 ||
                  strcmp(ext, "GL_ANGLE_clip_cull_distance") == 0)
         {
-#ifdef RIVE_ANDROID
-            // Don't use EXT_clip_cull_distance or ANGLE_clip_cull_distance if
-            // we're on ANGLE. Various Galaxy devices using ANGLE have bugs with
-            // these extensions.
-            capabilities.EXT_clip_cull_distance = !capabilities.isANGLEOrWebGL;
-#else
             capabilities.EXT_clip_cull_distance = true;
-#endif
         }
         else if (strcmp(ext, "GL_EXT_multisampled_render_to_texture") == 0)
         {
@@ -2754,6 +2776,17 @@ std::unique_ptr<RenderContext> RenderContextGLImpl::MakeContext(
         }
     }
 
+    if (capabilities.EXT_clip_cull_distance)
+    {
+        if (capabilities.isANGLESystemDriver)
+        {
+            // Don't use EXT_clip_cull_distance or ANGLE_clip_cull_distance if
+            // our system GL driver is ANGLE. Various Galaxy devices using ANGLE
+            // have bugs with these extensions.
+            capabilities.EXT_clip_cull_distance = false;
+        }
+    }
+
     if (capabilities.EXT_multisampled_render_to_texture)
     {
         if (strstr(rendererString, "Direct3D") != nullptr)
@@ -2818,19 +2851,21 @@ std::unique_ptr<RenderContext> RenderContextGLImpl::MakeContext(
     if (!contextOptions.disablePixelLocalStorage)
     {
 #ifdef RIVE_ANDROID
-        // Favor MSAA over pixel local storage on Android for the sake of
-        // consistency and stability, except on PowerVR pre-1.15, where MSAA
-        // doesn't work. On these devices, pixel local storage is a fallback.
-        if (capabilities.isPowerVR &&
-            !capabilities.isVendorDriverVersionAtLeast(1, 15) &&
-            capabilities.EXT_shader_pixel_local_storage &&
+        if (capabilities.EXT_shader_pixel_local_storage &&
             (capabilities.ARM_shader_framebuffer_fetch ||
              capabilities.EXT_shader_framebuffer_fetch))
         {
-            return MakeContext(rendererString,
-                               capabilities,
-                               MakePLSImplEXTNative(capabilities),
-                               contextOptions.shaderCompilationMode);
+            // Favor MSAA over pixel local storage on PowerVR due to various
+            // bugs in its driver, except on PowerVR pre-1.15, where MSAA
+            // doesn't work.
+            if (!capabilities.isPowerVR ||
+                !capabilities.isVendorDriverVersionAtLeast(1, 15))
+            {
+                return MakeContext(rendererString,
+                                   capabilities,
+                                   MakePLSImplEXTNative(capabilities),
+                                   contextOptions.shaderCompilationMode);
+            }
         }
 #else
         if (capabilities.ANGLE_shader_pixel_local_storage_coherent)
@@ -2906,22 +2941,31 @@ bool RenderContextGLImpl::GLPipelineManager::advanceCreation(
                                          props.shaderMiscFlags);
 }
 
-RenderContextGLImpl::GLVertexShaderManager::GLVertexShaderManager(
-    RenderContextGLImpl* context) :
-    m_context(context)
-{}
-
-RenderContextGLImpl::DrawShader RenderContextGLImpl::GLVertexShaderManager ::
-    createVertexShader(gpu::DrawType drawType,
-                       gpu::ShaderFeatures shaderFeatures,
-                       gpu::InterlockMode interlockMode)
+std::unique_ptr<RenderContextGLImpl::DrawShader> RenderContextGLImpl::
+    GLPipelineManager::createVertexShader(DrawType drawType,
+                                          ShaderFeatures shaderFeatures,
+                                          InterlockMode interlockMode)
 {
-    return DrawShader(m_context,
-                      GL_VERTEX_SHADER,
-                      drawType,
-                      shaderFeatures,
-                      interlockMode,
-                      gpu::ShaderMiscFlags::none);
+    return std::make_unique<DrawShader>(m_context,
+                                        GL_VERTEX_SHADER,
+                                        drawType,
+                                        shaderFeatures,
+                                        interlockMode,
+                                        ShaderMiscFlags::none);
+}
+
+std::unique_ptr<RenderContextGLImpl::DrawShader> RenderContextGLImpl::
+    GLPipelineManager::createFragmentShader(DrawType drawType,
+                                            ShaderFeatures shaderFeatures,
+                                            InterlockMode interlockMode,
+                                            ShaderMiscFlags miscFlags)
+{
+    return std::make_unique<DrawShader>(m_context,
+                                        GL_FRAGMENT_SHADER,
+                                        drawType,
+                                        shaderFeatures,
+                                        interlockMode,
+                                        miscFlags);
 }
 
 std::unique_ptr<RenderContext> RenderContextGLImpl::MakeContext(
